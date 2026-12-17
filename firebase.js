@@ -24,6 +24,8 @@ import {
 import {
   initializeFirestore,
   persistentLocalCache,
+  disableNetwork,
+  enableNetwork,
   doc,
   writeBatch,
   getDoc,
@@ -90,6 +92,33 @@ export function googleAccessTokenFrom(result) {
   } catch (err) {
     return null;
   }
+}
+
+// Dec 2026: force Firestore to drop its connections and open new ones.
+//
+// Detaching and re-attaching listeners is NOT enough to revive a dead stream.
+// Every listener on this db shares one underlying "watch" connection, and a
+// re-attach simply rides the existing one. On a phone that has been
+// suspended, that connection can be a zombie: the SDK believes it is open,
+// the server stopped sending down it long ago, and no error ever fires. The
+// write side is a separate connection opened on demand - which is exactly
+// why the phone kept SENDING changes while receiving none.
+//
+// disableNetwork/enableNetwork is the only public way to make the SDK tear
+// the connection down and dial again. Queued writes are kept and sent on
+// re-enable; nothing is lost. Serialised, so two triggers arriving together
+// (visibility + online) cannot interleave a disable with an enable.
+let restartChain = Promise.resolve();
+export function restartNetwork() {
+  restartChain = restartChain
+    .then(() => disableNetwork(db))
+    .then(() => enableNetwork(db))
+    .catch((err) => {
+      console.error('network restart failed:', err);
+      // Never leave the network off because the cycle tripped halfway.
+      return enableNetwork(db).catch(() => {});
+    });
+  return restartChain;
 }
 
 export function endSignIn() {

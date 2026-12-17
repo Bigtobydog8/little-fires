@@ -139,10 +139,18 @@ export {
 //
 // Serialised through a single in-flight promise so two rapid flushes cannot
 // interleave their batches.
+//
+// 17 Dec 2026: a failure no longer poisons the chain. It used to be
+// pushChain.then(...) on its own, and .then on a REJECTED promise never runs
+// its callback - so one failed batch (a rules rejection, a quota error)
+// silently stopped every later push from this page until it was reloaded,
+// while the app carried on as if it were syncing. Each call now starts from
+// a chain that has had its failure absorbed, and returns its OWN promise, so
+// the caller still sees its own error and keeps the stamps un-advanced.
 let pushChain = Promise.resolve();
 export function pushDocs(ops) {
-  if (!ops || !ops.length) return pushChain;
-  pushChain = pushChain.then(async () => {
+  if (!ops || !ops.length) return pushChain.catch(() => {});
+  const run = pushChain.catch(() => {}).then(async () => {
     for (let i = 0; i < ops.length; i += 450) {
       const slice = ops.slice(i, i + 450);
       const batch = writeBatch(db);
@@ -152,7 +160,8 @@ export function pushDocs(ops) {
       await batch.commit();
     }
   });
-  return pushChain;
+  pushChain = run;
+  return run;
 }
 
 export function describeAuthError(err) {

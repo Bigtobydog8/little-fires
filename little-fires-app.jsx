@@ -13,6 +13,7 @@ import {
   googleAccessTokenFrom,
   describeAuthError,
   pushDocs,
+  restartNetwork,
   getDoc,
   setDoc,
   updateDoc,
@@ -3008,7 +3009,7 @@ function collectSelectedBlocks(area, range) {
 // running the build I just deployed, or a cached one?" - a question that has
 // cost real debugging time, because a stale service-worker cache and a broken
 // feature look identical from the outside. Bumped on every delivery.
-const BUILD_STAMP = '2026-11-25 1000';
+const BUILD_STAMP = '2026-12-17 1700';
 
 const SUGGESTED_LISTS = ['Travel', 'Groceries', 'Health'];
 
@@ -3329,6 +3330,46 @@ function newerStamp(a, b) {
   return a > b;
 }
 
+// 17 Dec 2026 - the bug behind every "my phone is out of sync again".
+//
+// pushedStamps lives in memory, so a freshly opened app has none, and the
+// mirror treated "no stamp" as "never pushed": every cold start re-sent EVERY
+// local record. The original comment called that idempotent - "the same docs
+// written with the same content". True only if this device is up to date. A
+// device that was closed while another one made changes holds OLD copies, and
+// the write is a whole-document replace with no comparison on the server. So
+// opening the phone overwrote the cloud's newer records with the phone's
+// stale ones, the phone then "received" its own stale data back, and the
+// desktop - which still had the right version locally and a stamp saying it
+// had been pushed - never sent it again. Seen in the Firestore console: a task
+// completed on the desktop reverted in the cloud to its creation-day copy
+// minutes after the phone was opened.
+//
+// The rule now: a device does not push a kind of record until the SERVER has
+// told it what is already there (see hydratedRef), and this function turns
+// that server snapshot into stamps:
+//   - same updatedAt both sides  -> already in the cloud, stamp it, don't push
+//   - local newer than the cloud -> clear the stamp so it IS pushed. This is
+//     also the repair path: a good local copy that something overwrote in the
+//     cloud gets sent again instead of being trusted as "already pushed".
+//   - cloud newer                -> nothing here; the merge takes the cloud's
+//     copy and stamps it.
+//   - not in the cloud at all    -> stamp left alone (unstamped = pushed once).
+// stampsFor(record) returns the stamp map that record belongs to, because
+// live and archived tasks share a collection but not a map.
+function reconcilePushedStamps(localRecords, remoteRecords, stampsFor) {
+  const remoteById = new Map();
+  (remoteRecords || []).forEach(r => { if (r && r.id != null) remoteById.set(r.id, r); });
+  (localRecords || []).forEach(l => {
+    if (!l || l.id == null) return;
+    const r = remoteById.get(l.id);
+    if (!r) return;
+    const stamps = stampsFor(l);
+    if (newerStamp(l.updatedAt, r.updatedAt)) delete stamps[l.id];
+    else if (l.updatedAt && l.updatedAt === r.updatedAt) stamps[l.id] = l.updatedAt;
+  });
+}
+
 // records: flat array of local records (each already carrying listKey, and
 //          archived:true where applicable - i.e. flattenForSync output)
 // remote:  flat array of cloud docs (same shape - they were written by
@@ -3391,7 +3432,7 @@ function unionTombstones(a, b) {
   return out;
 }
 
-export { mergeSyncedRecords, unflattenByList, unionTombstones, newerStamp };
+export { mergeSyncedRecords, unflattenByList, unionTombstones, newerStamp, reconcilePushedStamps };
 
 // ---- Session 3: one-way push, personal data ---------------------------------
 //
@@ -10224,6 +10265,11 @@ function LittleFiresApp() {
   const pushedStampsRef = React.useRef({
     tasks: {}, archivedTasks: {}, projects: {}, goals: {}, notes: {}
   });
+  // Which collections the SERVER has reported on since this page loaded. An
+  // adopted device pushes nothing of a kind until its entry is true - see
+  // reconcilePushedStamps for the overwrite this prevents. `shared` holds the
+  // household id it was hydrated for, since a re-pair is a different tree.
+  const hydratedRef = React.useRef({ tasks: false, projects: false, goals: false, notes: false, shared: null });
   const [syncStatus, setSyncStatus] = useState('');
   // Sep 2026: a phone that had been backgrounded for days pushed fine but
   // received nothing, while the status line said "Synced" - because that
@@ -10239,9 +10285,14 @@ function LittleFiresApp() {
   // quiet app.
   const [listenerEpoch, setListenerEpoch] = useState(0);
   const [syncLive, setSyncLive] = useState(false);
+  // Dec 2026: the Sep fix above was only half of one. Re-attaching listeners
+  // re-used the SAME underlying connection, so a zombie stream on a resumed
+  // phone stayed a zombie - and the liveness signal was fooled too (see the
+  // fromCache note in attach). restartNetwork makes Firestore actually hang
+  // up and redial; the listeners are re-attached once it has.
   const remountListeners = React.useCallback(() => {
     setSyncLive(false);
-    setListenerEpoch(e => e + 1);
+    restartNetwork().then(() => setListenerEpoch(e => e + 1));
   }, []);
   // A grace period before saying anything: the first snapshot normally lands
   // in well under a second, and a status line that flashes "Reconnecting" on
@@ -10280,6 +10331,14 @@ function LittleFiresApp() {
 
   const mirrorKind = React.useCallback((kind, value) => {
     if (!authUser) return;
+    // Read from storage, not from the syncAdopted state: on a cold start this
+    // runs in the same commit that sets authUser, one render BEFORE that state
+    // catches up - exactly the window the blind push used to go out in.
+    // A device that has not adopted has no listeners and so nothing to wait
+    // for; its one-way copy behaves as it always has.
+    let adopted = false;
+    try { adopted = localStorage.getItem('little_fires_sync_adopted_' + authUser.uid) === '1'; } catch (e) {}
+    if (adopted && !hydratedRef.current[SYNC_COLLECTIONS[kind]]) return;
     const stamps = pushedStampsRef.current[kind];
     // Session 2b: shared lists have their own home (the household) and their
     // own mirror below. The personal tree never carries them again - the
@@ -10342,6 +10401,8 @@ function LittleFiresApp() {
   // forever). Adoption is a choice, made once, on the Account card.
   const [syncAdopted, setSyncAdopted] = useState(false);
   useEffect(() => {
+    // A different account is a different cloud: nothing is known about it yet.
+    hydratedRef.current = { tasks: false, projects: false, goals: false, notes: false, shared: null };
     if (!authUser) { setSyncAdopted(false); return; }
     try {
       setSyncAdopted(localStorage.getItem('little_fires_sync_adopted_' + authUser.uid) === '1');
@@ -10407,6 +10468,25 @@ function LittleFiresApp() {
     };
   }, [authUser, remountListeners]);
 
+  // Declared down here, below syncAdopted, on purpose: an effect's deps are
+  // read at render time, and naming a later-declared state is a crash.
+  // Self-healing: while signed in and nothing has arrived FROM THE SERVER,
+  // redial on a slow timer instead of waiting for the person to notice and
+  // sign out and in. No listener churn and no extra reads - the attached
+  // listeners resume by themselves once the connection is real. 20s, not
+  // faster, so a merely slow network is never interrupted mid-connect.
+  useEffect(() => {
+    // Only once this device has adopted sync: before that no listener is
+    // attached, nothing can ever arrive, and this would redial forever.
+    if (!authUser || !syncAdopted || syncLive) return;
+    const t = setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      restartNetwork();
+    }, 20000);
+    return () => clearInterval(t);
+  }, [authUser, syncAdopted, syncLive, listenerEpoch]);
+
   useEffect(() => {
     if (!authUser || !syncAdopted) return;
     const uid = authUser.uid;
@@ -10427,19 +10507,40 @@ function LittleFiresApp() {
     // re-running it on every snapshot (including our own echoes) is safe by
     // construction - that property has twenty pinned tests.
     const attach = (col, apply) => {
-      unsubs.push(onSnapshot(collection(db, 'users/' + uid + '/' + col), (snap) => {
+      // includeMetadataChanges is what makes the liveness test below possible:
+      // without it, a cache that already matches the server produces no
+      // second snapshot at all, and "the server has spoken" would be
+      // indistinguishable from "the server never answered". The extra
+      // callbacks it causes are harmless - the merge is idempotent.
+      unsubs.push(onSnapshot(collection(db, 'users/' + uid + '/' + col), { includeMetadataChanges: true }, (snap) => {
         // Proof of an arriving stream, not merely a successful send.
-        setSyncLive(true);
+        // Dec 2026: ONLY a snapshot the server vouched for counts. With the
+        // offline cache on, the first snapshot of every attach is served
+        // instantly from this device's own IndexedDB - so the old
+        // unconditional setSyncLive(true) lit "Synced" on a phone whose
+        // connection was dead, which is the exact lie this flag exists to
+        // prevent.
+        const fromServer = !snap.metadata.fromCache;
+        if (fromServer) setSyncLive(true);
         const remote = [];
         snap.forEach(d => remote.push(d.data()));
-        apply(remote);
+        apply(remote, fromServer);
       }, (err) => {
         console.error('sync listen failed (' + col + '):', err);
         setSyncStatus(describeSyncError(err));
       }));
     };
 
-    attach('tasks', (remote0) => {
+    // Every apply below has the same two-line shape after its merge:
+    //   on a SERVER snapshot, reconcile the stamps and open the push gate;
+    //   if the merge changed nothing, run the mirror by hand - no state
+    //   changes, so no effect will, and anything this device holds that the
+    //   cloud lacks would otherwise wait for the next unrelated edit.
+    // When the merge DID change something the mirror must NOT be called
+    // here: the refs still hold the pre-merge records, and pushing those
+    // would send the old copies the merge just replaced. The state update
+    // re-runs the mirror effects with the merged data instead.
+    attach('tasks', (remote0, fromServer) => {
       // Stale pre-2b copies of shared-list tasks still sit in the personal
       // tree; merging them would resurrect the shared list from the wrong
       // source. The household listener is their only door now.
@@ -10455,6 +10556,15 @@ function LittleFiresApp() {
         ...flattenForSync('archivedTasks', noShared(archivedTasksRef.current))
       ].map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
+      if (fromServer) {
+        reconcilePushedStamps(localFlat, remote,
+          r => pushedStampsRef.current[r.archived ? 'archivedTasks' : 'tasks']);
+        hydratedRef.current.tasks = true;
+        if (!changedIds.size) {
+          mirrorKind('tasks', allListsRef.current);
+          mirrorKind('archivedTasks', archivedTasksRef.current);
+        }
+      }
       if (!changedIds.size) return;
       // Applied remote content is by definition already in the cloud - stamp
       // it as pushed so the mirror does not send it straight back up.
@@ -10486,28 +10596,43 @@ function LittleFiresApp() {
       });
     });
 
-    attach('projects', (remote) => {
+    attach('projects', (remote, fromServer) => {
       const tomb = unionTombstones(deletedProjectIdsRef.current, remoteTombstonesRef.current.projects);
       const localFlat = flattenForSync('projects', projectsRef.current).map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
+      if (fromServer) {
+        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.projects);
+        hydratedRef.current.projects = true;
+        if (!changedIds.size) mirrorKind('projects', projectsRef.current);
+      }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.projects[r.id] = r.updatedAt || 'pushed'; });
       setProjects(unflattenByList(sortByOrderIndex(merged), TASK_LISTS));
     });
 
-    attach('goals', (remote) => {
+    attach('goals', (remote, fromServer) => {
       const tomb = unionTombstones(deletedGoalIdsRef.current, remoteTombstonesRef.current.goals);
       const localFlat = flattenForSync('goals', goalsRef.current).map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
+      if (fromServer) {
+        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.goals);
+        hydratedRef.current.goals = true;
+        if (!changedIds.size) mirrorKind('goals', goalsRef.current);
+      }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.goals[r.id] = r.updatedAt || 'pushed'; });
       setGoals(unflattenByList(sortByOrderIndex(merged), TASK_LISTS));
     });
 
-    attach('notes', (remote) => {
+    attach('notes', (remote, fromServer) => {
       const tomb = unionTombstones(deletedNoteIdsRef.current, remoteTombstonesRef.current.notes);
       const localFlat = notesRef.current || [];
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
+      if (fromServer) {
+        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.notes);
+        hydratedRef.current.notes = true;
+        if (!changedIds.size) mirrorKind('notes', notesRef.current);
+      }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.notes[r.id] = r.updatedAt || 'pushed'; });
       // Newest-first, matching how the app orders them on creation.
@@ -10771,6 +10896,9 @@ function LittleFiresApp() {
   const mirrorShared = React.useCallback(() => {
     const hh = householdRef.current;
     if (!authUser || !hh) return;
+    // Same gate as the personal mirror, and here the stakes are higher: a
+    // blind push from a stale device overwrites the PARTNER's newer edits.
+    if (hydratedRef.current.shared !== hh.id) return;
     const myUid = authUser.uid;
     const pUid = partnerUidOf(hh);
     const shared = new Set(sharedKeysRef.current);
@@ -10820,8 +10948,12 @@ function LittleFiresApp() {
       remoteSharedTombstonesRef.current = snap.exists() ? (snap.data() || {}) : {};
     }, (err) => console.error('shared tombstone listen failed:', err)));
 
-    unsubs.push(onSnapshot(collection(db, 'households/' + hid + '/tasks'), (snap) => {
-      setSyncLive(true);
+    // includeMetadataChanges for the same reason as the personal listeners:
+    // without it a cache that already matches the server never produces a
+    // server-vouched snapshot, and the push gate above would never open.
+    unsubs.push(onSnapshot(collection(db, 'households/' + hid + '/tasks'), { includeMetadataChanges: true }, (snap) => {
+      // Same rule as the personal listeners: a cached snapshot proves nothing.
+      if (!snap.metadata.fromCache) setSyncLive(true);
       const remote = [];
       snap.forEach(d => remote.push(translateAssigneesIn(d.data(), myUid)));
       const shared = new Set(sharedKeysRef.current);
@@ -10841,9 +10973,14 @@ function LittleFiresApp() {
         ...flattenForSync('archivedTasks', onlyShared(archivedTasksRef.current))
       ].map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remoteKnown, tomb);
-      if (!changedIds.size) return;
       const stamps = pushedStampsRef.current.sharedTasks ||
         (pushedStampsRef.current.sharedTasks = {});
+      if (!snap.metadata.fromCache) {
+        reconcilePushedStamps(localFlat, remoteKnown, () => stamps);
+        hydratedRef.current.shared = hid;
+        if (!changedIds.size) mirrorShared();
+      }
+      if (!changedIds.size) return;
       merged.forEach(r => {
         if (changedIds.has(r.id)) stamps[r.id] = r.updatedAt || 'pushed';
       });

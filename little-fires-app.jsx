@@ -3009,7 +3009,7 @@ function collectSelectedBlocks(area, range) {
 // running the build I just deployed, or a cached one?" - a question that has
 // cost real debugging time, because a stale service-worker cache and a broken
 // feature look identical from the outside. Bumped on every delivery.
-const BUILD_STAMP = '2026-12-17 1700';
+const BUILD_STAMP = '2026-12-17 1645';
 
 const SUGGESTED_LISTS = ['Travel', 'Groceries', 'Health'];
 

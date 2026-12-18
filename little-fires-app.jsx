@@ -3067,7 +3067,7 @@ function collectSelectedBlocks(area, range) {
 // running the build I just deployed, or a cached one?" - a question that has
 // cost real debugging time, because a stale service-worker cache and a broken
 // feature look identical from the outside. Bumped on every delivery.
-const BUILD_STAMP = '2026-12-18 1200';
+const BUILD_STAMP = '2026-12-18 1330';
 
 const SUGGESTED_LISTS = ['Travel', 'Groceries', 'Health'];
 
@@ -3415,7 +3415,14 @@ function newerStamp(a, b) {
 //   - not in the cloud at all    -> stamp left alone (unstamped = pushed once).
 // stampsFor(record) returns the stamp map that record belongs to, because
 // live and archived tasks share a collection but not a map.
-function reconcilePushedStamps(localRecords, remoteRecords, stampsFor) {
+// Returns how many local records are newer than the cloud's copy - the only
+// case in which a snapshot should make this device send anything.
+// sentRecently(id): true if this device sent that record moments ago. Such a
+// record can still look "older in the cloud" for an instant - the write is
+// queued behind another, or was just refused - and un-stamping it there
+// would send it again on every snapshot until it landed.
+function reconcilePushedStamps(localRecords, remoteRecords, stampsFor, sentRecently) {
+  let localNewer = 0;
   const remoteById = new Map();
   (remoteRecords || []).forEach(r => { if (r && r.id != null) remoteById.set(r.id, r); });
   (localRecords || []).forEach(l => {
@@ -3423,9 +3430,15 @@ function reconcilePushedStamps(localRecords, remoteRecords, stampsFor) {
     const r = remoteById.get(l.id);
     if (!r) return;
     const stamps = stampsFor(l);
-    if (newerStamp(l.updatedAt, r.updatedAt)) delete stamps[l.id];
+    if (newerStamp(l.updatedAt, r.updatedAt)) {
+      if (sentRecently && sentRecently(l.id)) return;
+      delete stamps[l.id]; localNewer++;
+    }
     else if (l.updatedAt && l.updatedAt === r.updatedAt) stamps[l.id] = l.updatedAt;
+    // No updatedAt here, and the cloud already holds the record: nothing to send.
+    else if (!l.updatedAt && !stamps[l.id]) stamps[l.id] = 'pushed';
   });
+  return localNewer;
 }
 
 // records: flat array of local records (each already carrying listKey, and
@@ -3526,7 +3539,14 @@ function diffDirtyRecords(records, pushedStamps) {
   for (const r of records) {
     if (!r || r.id === undefined || r.id === null) continue;
     const last = pushedStamps[r.id];
-    if (!last || !r.updatedAt || r.updatedAt !== last) dirty.push(r);
+    // 18 Dec 2026: a record with no updatedAt used to count as dirty on EVERY
+    // run, stamp or no stamp - "nothing to compare, so push it". Harmless
+    // while the mirror only ran on edits; ruinous once it also ran on sync
+    // snapshots, because each push produced a snapshot that ran the mirror
+    // that pushed them again. That loop spent the whole free daily write
+    // quota twice. Now: pushed once (stamped 'pushed'), then left alone until
+    // an edit gives it a real updatedAt.
+    if (!last || (r.updatedAt && r.updatedAt !== last)) dirty.push(r);
   }
   return dirty;
 }
@@ -3658,6 +3678,8 @@ function describeSyncError(err) {
     case 'unavailable':
     case 'deadline-exceeded':
       return 'Cloud unreachable right now. Changes are saved on this device and queued.';
+    case 'lf/write-limit':
+      return 'Paused sending: this device tried to write far more than normal in a few minutes, which usually means a bug. Changes are safe here; reload to resume.';
     case 'unauthenticated':
       return 'Sign-in expired. Sign out and back in to resume syncing; nothing local is lost.';
     default:
@@ -10441,6 +10463,42 @@ function LittleFiresApp() {
   listLabelsRef.current = settings.listLabels || {};
   const sharedKeysSig = sharedListKeys.join('|');
 
+  // 18 Dec 2026 (review of the write-loop fix): two more ways to spin.
+  //
+  // 1. A REFUSED push looped. Refusal (quota used up, rules) rolled the
+  //    stamps back, Firestore's cache reverted and fired a snapshot, the
+  //    snapshot saw "this device is newer than the cloud" and pushed again -
+  //    as fast as the network could say no. So failures now back off: 30s,
+  //    doubling to 10 minutes, with ONE timer that retries everything. That
+  //    timer is also what makes sync resume by itself after the daily quota
+  //    resets, with no reload.
+  // 2. sentAtRef feeds reconcilePushedStamps' sentRecently - see there.
+  const pushBackoffRef = React.useRef({ until: 0, delay: 0, timer: null });
+  const retryMirrorsRef = React.useRef(null);
+  const sentAtRef = React.useRef({});
+  const sentRecently = React.useCallback((id) => {
+    const t = sentAtRef.current[id];
+    return !!t && Date.now() - t < 60000;
+  }, []);
+  const notePushFailure = React.useCallback(() => {
+    const b = pushBackoffRef.current;
+    b.delay = Math.min(b.delay ? b.delay * 2 : 30000, 600000);
+    b.until = Date.now() + b.delay;
+    if (b.timer) clearTimeout(b.timer);
+    b.timer = setTimeout(() => {
+      b.timer = null;
+      if (retryMirrorsRef.current) retryMirrorsRef.current();
+    }, b.delay + 100);
+  }, []);
+  const notePushSuccess = React.useCallback(() => {
+    const b = pushBackoffRef.current;
+    b.delay = 0; b.until = 0;
+    if (b.timer) { clearTimeout(b.timer); b.timer = null; }
+  }, []);
+  useEffect(() => () => {
+    if (pushBackoffRef.current.timer) clearTimeout(pushBackoffRef.current.timer);
+  }, []);
+
   const mirrorKind = React.useCallback((kind, value) => {
     if (!authUser) return;
     // Read from storage, not from the syncAdopted state: on a cold start this
@@ -10463,18 +10521,29 @@ function LittleFiresApp() {
     const rows = flattenForSync(kind, scoped);
     const dirty = diffDirtyRecords(rows.map(r => r.record), stamps);
     if (!dirty.length) return;
+    // Backing off after a refusal: stay dirty, the retry timer will be back.
+    if (Date.now() < pushBackoffRef.current.until) return;
     const uid = authUser.uid;
     const col = SYNC_COLLECTIONS[kind];
     const ops = dirty.map(r => ({
       path: 'users/' + uid + '/' + col + '/' + r.id,
       data: stripUndefined(r)
     }));
+    // Stamped when SENT, not when acknowledged. A commit is only acknowledged
+    // once the server has it - offline or over quota that can take hours -
+    // and until then every state change re-ran this and queued the same
+    // records again. Rolled back below if the send fails.
+    const sent = {};
+    const sentNow = Date.now();
+    dirty.forEach(r => { sent[r.id] = r.updatedAt || 'pushed'; stamps[r.id] = sent[r.id]; sentAtRef.current[r.id] = sentNow; });
     pushDocs(ops).then(() => {
-      dirty.forEach(r => { stamps[r.id] = r.updatedAt || 'pushed'; });
+      notePushSuccess();
       // A success wipes any stale failure message - the status line reports
       // the present, not the history.
       setSyncStatus('');
     }).catch((err) => {
+      notePushFailure();
+      Object.keys(sent).forEach(id => { if (stamps[id] === sent[id]) delete stamps[id]; });
       // Never blocks local work. The stamp is NOT advanced on failure, so the
       // same records are simply dirty again next run - offline persistence
       // makes this rare (queued writes resolve), but a rules rejection would
@@ -10493,16 +10562,48 @@ function LittleFiresApp() {
   // Tombstones ride as four single documents under users/{uid}/meta - they
   // are id->timestamp maps, not per-record data, and a delete on this device
   // must reach the cloud or Session 4 resurrects it from there.
-  useEffect(() => {
+  //
+  // 18 Dec 2026: this was the last blind overwrite. It wrote all four docs
+  // with THIS device's map on every app open and every delete - four writes
+  // a launch for nothing, and worse, a device that had been closed replaced
+  // the cloud's list of deletions with its own shorter one, so a task
+  // deleted on the desktop came back on the phone. Now, on a syncing device:
+  // nothing is written until the cloud's copy of that doc has been read, the
+  // write is the UNION of both, and it only happens when this device knows a
+  // deletion the cloud does not.
+  const tombLoadedRef = React.useRef({ tasks: false, notes: false, projects: false, goals: false });
+  const pushTombstones = React.useCallback((only) => {
     if (!authUser) return;
     const uid = authUser.uid;
-    pushDocs([
-      { path: 'users/' + uid + '/meta/tombstones_tasks', data: deletedTaskIds },
-      { path: 'users/' + uid + '/meta/tombstones_notes', data: deletedNoteIds },
-      { path: 'users/' + uid + '/meta/tombstones_projects', data: deletedProjectIds },
-      { path: 'users/' + uid + '/meta/tombstones_goals', data: deletedGoalIds }
-    ]).catch((err) => console.error('tombstone push failed:', err));
-  }, [authUser, deletedTaskIds, deletedNoteIds, deletedProjectIds, deletedGoalIds]);
+    let adopted = false;
+    try { adopted = localStorage.getItem('little_fires_sync_adopted_' + uid) === '1'; } catch (e) {}
+    const local = {
+      tasks: deletedTaskIdsRef.current, notes: deletedNoteIdsRef.current,
+      projects: deletedProjectIdsRef.current, goals: deletedGoalIdsRef.current
+    };
+    const ops = [];
+    Object.keys(local).forEach((kind) => {
+      if (only && only !== kind) return;
+      const mine = local[kind] || {};
+      if (!adopted) {
+        // One-way device: no listener, nothing to union with. As before, but
+        // an empty map is not worth a write.
+        if (!only && Object.keys(mine).length) ops.push({ path: 'users/' + uid + '/meta/tombstones_' + kind, data: mine });
+        return;
+      }
+      if (!tombLoadedRef.current[kind]) return;
+      const theirs = remoteTombstonesRef.current[kind] || {};
+      if (!Object.keys(mine).some(id => !theirs[id])) return;
+      const union = unionTombstones(mine, theirs);
+      // Assume it lands, so the next run does not send it again.
+      remoteTombstonesRef.current[kind] = union;
+      ops.push({ path: 'users/' + uid + '/meta/tombstones_' + kind, data: union });
+    });
+    if (!ops.length) return;
+    pushDocs(ops).catch((err) => console.error('tombstone push failed:', err));
+  }, [authUser]);
+  useEffect(() => { pushTombstones(); },
+    [pushTombstones, deletedTaskIds, deletedNoteIds, deletedProjectIds, deletedGoalIds]);
 
   // ---- Session 4: two-way -------------------------------------------------
   // Listeners attach only when this device has ADOPTED sync - a per-device,
@@ -10515,6 +10616,7 @@ function LittleFiresApp() {
   useEffect(() => {
     // A different account is a different cloud: nothing is known about it yet.
     hydratedRef.current = { tasks: false, projects: false, goals: false, notes: false, shared: null };
+    tombLoadedRef.current = { tasks: false, notes: false, projects: false, goals: false };
     if (!authUser) { setSyncAdopted(false); return; }
     try {
       setSyncAdopted(localStorage.getItem('little_fires_sync_adopted_' + authUser.uid) === '1');
@@ -10608,6 +10710,11 @@ function LittleFiresApp() {
     ['tasks', 'notes', 'projects', 'goals'].forEach((kind) => {
       unsubs.push(onSnapshot(doc(db, 'users/' + uid + '/meta/tombstones_' + kind), (snap) => {
         remoteTombstonesRef.current[kind] = snap.exists() ? (snap.data() || {}) : {};
+        // The cloud's copy is known: send up anything it is missing.
+        if (!snap.metadata.fromCache && !tombLoadedRef.current[kind]) {
+          tombLoadedRef.current[kind] = true;
+          pushTombstones(kind);
+        }
       }, (err) => {
         console.error('tombstone listen failed:', err);
         setSyncStatus(describeSyncError(err));
@@ -10645,9 +10752,11 @@ function LittleFiresApp() {
 
     // Every apply below has the same two-line shape after its merge:
     //   on a SERVER snapshot, reconcile the stamps and open the push gate;
-    //   if the merge changed nothing, run the mirror by hand - no state
-    //   changes, so no effect will, and anything this device holds that the
-    //   cloud lacks would otherwise wait for the next unrelated edit.
+    //   if the merge changed nothing, run the mirror by hand - but ONLY on
+    //   the first server snapshot or when this device holds something newer
+    //   than the cloud. These listeners also fire on metadata-only changes
+    //   (includeMetadataChanges), i.e. after every write this device makes;
+    //   running the mirror on all of them is what fed the 18 Dec write loop.
     // When the merge DID change something the mirror must NOT be called
     // here: the refs still hold the pre-merge records, and pushing those
     // would send the old copies the merge just replaced. The state update
@@ -10669,10 +10778,11 @@ function LittleFiresApp() {
       ].map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
       if (fromServer) {
-        reconcilePushedStamps(localFlat, remote,
-          r => pushedStampsRef.current[r.archived ? 'archivedTasks' : 'tasks']);
+        const first = !hydratedRef.current.tasks;
+        const newer = reconcilePushedStamps(localFlat, remote,
+          r => pushedStampsRef.current[r.archived ? 'archivedTasks' : 'tasks'], sentRecently);
         hydratedRef.current.tasks = true;
-        if (!changedIds.size) {
+        if (!changedIds.size && (first || newer)) {
           mirrorKind('tasks', allListsRef.current);
           mirrorKind('archivedTasks', archivedTasksRef.current);
         }
@@ -10715,9 +10825,10 @@ function LittleFiresApp() {
       const localFlat = flattenForSync('projects', projectsRef.current).map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
       if (fromServer) {
-        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.projects);
+        const first = !hydratedRef.current.projects;
+        const newer = reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.projects, sentRecently);
         hydratedRef.current.projects = true;
-        if (!changedIds.size) mirrorKind('projects', projectsRef.current);
+        if (!changedIds.size && (first || newer)) mirrorKind('projects', projectsRef.current);
       }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.projects[r.id] = r.updatedAt || 'pushed'; });
@@ -10729,9 +10840,10 @@ function LittleFiresApp() {
       const localFlat = flattenForSync('goals', goalsRef.current).map(r => r.record);
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
       if (fromServer) {
-        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.goals);
+        const first = !hydratedRef.current.goals;
+        const newer = reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.goals, sentRecently);
         hydratedRef.current.goals = true;
-        if (!changedIds.size) mirrorKind('goals', goalsRef.current);
+        if (!changedIds.size && (first || newer)) mirrorKind('goals', goalsRef.current);
       }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.goals[r.id] = r.updatedAt || 'pushed'; });
@@ -10743,9 +10855,10 @@ function LittleFiresApp() {
       const localFlat = notesRef.current || [];
       const { merged, changedIds } = mergeSyncedRecords(localFlat, remote, tomb);
       if (fromServer) {
-        reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.notes);
+        const first = !hydratedRef.current.notes;
+        const newer = reconcilePushedStamps(localFlat, remote, () => pushedStampsRef.current.notes, sentRecently);
         hydratedRef.current.notes = true;
-        if (!changedIds.size) mirrorKind('notes', notesRef.current);
+        if (!changedIds.size && (first || newer)) mirrorKind('notes', notesRef.current);
       }
       if (!changedIds.size) return;
       merged.forEach(r => { if (changedIds.has(r.id)) pushedStampsRef.current.notes[r.id] = r.updatedAt || 'pushed'; });
@@ -10809,7 +10922,8 @@ function LittleFiresApp() {
       { path: 'users/' + uid + '/meta/tombstones_goals', data: deletedGoalIds }
     );
     setSweepState('Pushing ' + ops.length + ' records…');
-    pushDocs(ops).then(() => {
+    // deliberate: one button press by a person, allowed past the loop breaker.
+    pushDocs(ops, { deliberate: true }).then(() => {
       const stamps = pushedStampsRef.current;
       Object.entries({
         tasks: allLists, archivedTasks: archivedTasks,
@@ -11026,33 +11140,59 @@ function LittleFiresApp() {
     ].map(r => r.record);
     const dirty = diffDirtyRecords(rows, stamps);
     if (!dirty.length) return;
+    if (Date.now() < pushBackoffRef.current.until) return;
     const ops = dirty.map(r => ({
       path: 'households/' + hh.id + '/tasks/' + r.id,
       data: stripUndefined(translateAssigneesOut(r, myUid, pUid))
     }));
+    // Stamped when sent - see mirrorKind.
+    const sent = {};
+    const sentNow = Date.now();
+    dirty.forEach(r => { sent[r.id] = r.updatedAt || 'pushed'; stamps[r.id] = sent[r.id]; sentAtRef.current[r.id] = sentNow; });
     pushDocs(ops).then(() => {
-      dirty.forEach(r => { stamps[r.id] = r.updatedAt || 'pushed'; });
+      notePushSuccess();
       setSyncStatus('');
     }).catch((err) => {
+      notePushFailure();
+      Object.keys(sent).forEach(id => { if (stamps[id] === sent[id]) delete stamps[id]; });
       console.error('shared mirror failed:', err);
       setSyncStatus(describeSyncError(err));
     });
   }, [authUser]);
 
   useEffect(() => { mirrorShared(); }, [allLists, archivedTasks, household, mirrorShared]);
+  // What the backoff timer runs. Refs, so it always sends the current data.
+  retryMirrorsRef.current = () => {
+    mirrorKind('tasks', allListsRef.current);
+    mirrorKind('archivedTasks', archivedTasksRef.current);
+    mirrorKind('projects', projectsRef.current);
+    mirrorKind('goals', goalsRef.current);
+    mirrorKind('notes', notesRef.current);
+    mirrorShared();
+  };
 
   // Shared tombstones: one doc in the household. The whole local map goes up
   // - ids are globally unique, so personal ids in it are inert noise, and
   // shipping the subset would mean tracking which delete was shared.
-  useEffect(() => {
-    if (!authUser || !household) return;
-    pushDocs([{
-      path: 'households/' + household.id + '/meta/tombstones_tasks',
-      data: deletedTaskIds
-    }]).catch((err) => console.error('shared tombstone push failed:', err));
-  }, [authUser, household, deletedTaskIds]);
-
+  // 18 Dec 2026: same rule as the personal tombstones - read first, write
+  // the union, and only when this device has a deletion the household doc
+  // lacks. The blind version let a reopened device erase the PARTNER's
+  // deletions.
   const remoteSharedTombstonesRef = React.useRef({});
+  const sharedTombLoadedRef = React.useRef(null);
+  const pushSharedTombstones = React.useCallback(() => {
+    const hh = householdRef.current;
+    if (!authUser || !hh || sharedTombLoadedRef.current !== hh.id) return;
+    const mine = deletedTaskIdsRef.current || {};
+    const theirs = remoteSharedTombstonesRef.current || {};
+    if (!Object.keys(mine).some(id => !theirs[id])) return;
+    const union = unionTombstones(mine, theirs);
+    remoteSharedTombstonesRef.current = union;
+    pushDocs([{ path: 'households/' + hh.id + '/meta/tombstones_tasks', data: union }])
+      .catch((err) => console.error('shared tombstone push failed:', err));
+  }, [authUser]);
+  useEffect(() => { pushSharedTombstones(); }, [pushSharedTombstones, household, deletedTaskIds]);
+
   useEffect(() => {
     if (!authUser || !household) return;
     const hid = household.id;
@@ -11060,6 +11200,10 @@ function LittleFiresApp() {
     const unsubs = [];
     unsubs.push(onSnapshot(doc(db, 'households/' + hid + '/meta/tombstones_tasks'), (snap) => {
       remoteSharedTombstonesRef.current = snap.exists() ? (snap.data() || {}) : {};
+      if (!snap.metadata.fromCache && sharedTombLoadedRef.current !== hid) {
+        sharedTombLoadedRef.current = hid;
+        pushSharedTombstones();
+      }
     }, (err) => console.error('shared tombstone listen failed:', err)));
 
     // includeMetadataChanges for the same reason as the personal listeners:
@@ -11090,9 +11234,10 @@ function LittleFiresApp() {
       const stamps = pushedStampsRef.current.sharedTasks ||
         (pushedStampsRef.current.sharedTasks = {});
       if (!snap.metadata.fromCache) {
-        reconcilePushedStamps(localFlat, remoteKnown, () => stamps);
+        const first = hydratedRef.current.shared !== hid;
+        const newer = reconcilePushedStamps(localFlat, remoteKnown, () => stamps, sentRecently);
         hydratedRef.current.shared = hid;
-        if (!changedIds.size) mirrorShared();
+        if (!changedIds.size && (first || newer)) mirrorShared();
       }
       if (!changedIds.size) return;
       merged.forEach(r => {

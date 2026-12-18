@@ -2138,6 +2138,64 @@ const COMPLETE_TOTAL_MS = COMPLETE_HOLD_MS + COMPLETE_ANIM_MS + 50;
 // button press reads as the app having hung rather than as a flourish.
 const MOVE_HOLD_MS = 0;
 
+// Dec 2026: changes from ANOTHER device leave with the same animation.
+//
+// A task completed on the desktop used to vanish from the phone in one frame:
+// the sync merge replaced the list, React dropped the row, and the rows below
+// jumped up. Locally the same change gets the tick, the hold and the
+// fade-and-collapse, because the Task plays its exit BEFORE committing.
+// Remote changes arrive already committed, so the exit has to be played
+// afterwards, over the data rather than before it:
+//
+//   - the listener records each open task that is about to leave a list as a
+//     "remote exit" - the record as it was, where it was, and why it left;
+//   - the list views put that old record back in its old place for as long
+//     as the exit runs (and hide the new one, so a completed task does not
+//     also appear in Completed half a second early - the same order the
+//     local path produces);
+//   - the Task, seeing _remoteExit on a record it is already showing (same
+//     key, so the same mounted card), plays the ordinary exit and clears the
+//     entry at the end instead of committing anything.
+//
+// Pure: this only computes the entries. The sync data itself is applied at
+// once, exactly as before - the ghost is display only, so nothing about
+// merging, stamps or pushing waits on an animation.
+function findRemoteExits(prevByList, nextByList, keys) {
+  const exits = [];
+  (keys || []).forEach((key) => {
+    const prev = (prevByList && prevByList[key]) || [];
+    const next = (nextByList && nextByList[key]) || [];
+    if (!prev.length) return;
+    const nextById = new Map();
+    next.forEach(t => { if (t && t.id != null) nextById.set(t.id, t); });
+    prev.forEach((t, index) => {
+      // Only rows that are on screen in To Do or Backlog have anywhere to
+      // leave from; a completed task leaving Completed just goes.
+      if (!t || t.id == null || t.completed) return;
+      const now = nextById.get(t.id);
+      let kind = null;
+      if (!now) kind = 'remove';                       // deleted, archived, moved list
+      else if (now.completed) kind = 'complete';
+      else if ((now.section || 'todo') !== (t.section || 'todo')) kind = 'move';
+      if (kind) exits.push({ id: t.id, listKey: key, index, kind, record: t });
+    });
+  });
+  return exits;
+}
+
+// Put ghosts back into a list for display: the old record at its old index,
+// with the arrived version of the same task held out until the ghost leaves.
+function withRemoteExits(list, listKey, remoteExits) {
+  const ghosts = Object.values(remoteExits || {}).filter(g => g.listKey === listKey);
+  if (!ghosts.length) return list || [];
+  const ghostIds = new Set(ghosts.map(g => g.id));
+  const out = (list || []).filter(t => !ghostIds.has(t.id));
+  ghosts.sort((a, b) => a.index - b.index).forEach(g => {
+    out.splice(Math.min(g.index, out.length), 0, { ...g.record, _remoteExit: g.kind });
+  });
+  return out;
+}
+
 // How long the details take to slide shut. Shorter than the task exit above:
 // that one has a story to tell (the tick, then the row leaving), while this is
 // just a panel getting out of the way, and a slow close makes the app feel
@@ -3009,7 +3067,7 @@ function collectSelectedBlocks(area, range) {
 // running the build I just deployed, or a cached one?" - a question that has
 // cost real debugging time, because a stale service-worker cache and a broken
 // feature look identical from the outside. Bumped on every delivery.
-const BUILD_STAMP = '2026-12-17 1645';
+const BUILD_STAMP = '2026-12-18 1200';
 
 const SUGGESTED_LISTS = ['Travel', 'Groceries', 'Health'];
 
@@ -3787,7 +3845,8 @@ const Task = ({ task, listName, showMoveButtons, onGoTo }) => {
     toggleTask,
     updateTaskDetails,
     updateTaskDueDate,
-    updateTaskPriority
+    updateTaskPriority,
+    clearRemoteExit
   } = React.useContext(TaskContext);
 
   // With a time set, overdue means past that moment. Without one, the task
@@ -4262,6 +4321,19 @@ const Task = ({ task, listName, showMoveButtons, onGoTo }) => {
       setMeasuredHeight(null);
     }, holdMs + COMPLETE_ANIM_MS + 50);
   };
+
+  // A ghost from another device's change (see findRemoteExits): play the
+  // exit this device would have played, then drop the ghost. The commit is
+  // only the clear - the change itself is already in the data.
+  const remoteExit = task._remoteExit;
+  React.useEffect(() => {
+    if (!remoteExit) return;
+    if (completeTimeoutRef.current) clearTimeout(completeTimeoutRef.current);
+    if (collapseTimeoutRef.current) clearTimeout(collapseTimeoutRef.current);
+    runExit(() => clearRemoteExit && clearRemoteExit(task.id),
+      remoteExit === 'complete' ? COMPLETE_HOLD_MS : MOVE_HOLD_MS,
+      { ticksBox: remoteExit === 'complete' });
+  }, [remoteExit]);
 
   const requestComplete = () => {
     if (task.isArchived) return;
@@ -10270,6 +10342,46 @@ function LittleFiresApp() {
   // reconcilePushedStamps for the overwrite this prevents. `shared` holds the
   // household id it was hydrated for, since a re-pair is a different tree.
   const hydratedRef = React.useRef({ tasks: false, projects: false, goals: false, notes: false, shared: null });
+  // Ghost rows for changes that arrived from another device - see
+  // findRemoteExits. Keyed by task id.
+  const [remoteExits, setRemoteExits] = useState({});
+  const remoteExitsOnRef = React.useRef(true);
+  // Honour App Behavior's completion pause: someone who turned it off wants
+  // tasks gone the instant they are done, whichever device did it.
+  remoteExitsOnRef.current = settings.completionDelay !== false;
+  const clearRemoteExit = React.useCallback((id) => {
+    setRemoteExits(prev => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const noteRemoteExits = React.useCallback((prevByList, nextByList, keys) => {
+    if (!remoteExitsOnRef.current) return;
+    // Nobody is watching a hidden page; on return it should just be current.
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const exits = findRemoteExits(prevByList, nextByList, keys);
+    // A big batch is a catch-up or a resync, not something a person just did
+    // on another device - a dozen rows flying out at once is noise.
+    if (!exits.length || exits.length > 8) return;
+    setRemoteExits(prev => {
+      const next = { ...prev };
+      exits.forEach(e => { next[e.id] = e; });
+      return next;
+    });
+    // Backstop. The Task clears its own entry when its exit finishes; this
+    // catches ghosts on a list that is not on screen, which no Task will ever
+    // play, so they cannot reappear when that list is opened later.
+    setTimeout(() => {
+      setRemoteExits(prev => {
+        let changed = false;
+        const next = { ...prev };
+        exits.forEach(e => { if (next[e.id] === e) { delete next[e.id]; changed = true; } });
+        return changed ? next : prev;
+      });
+    }, COMPLETE_TOTAL_MS + 1500);
+  }, []);
   const [syncStatus, setSyncStatus] = useState('');
   // Sep 2026: a phone that had been backgrounded for days pushed fine but
   // received nothing, while the status line said "Synced" - because that
@@ -10584,6 +10696,8 @@ function LittleFiresApp() {
       // untouched.
       const liveByList = unflattenByList(live, TASK_LISTS);
       const archByList = unflattenByList(archived.map(({ archived: _a, ...rest }) => rest), TASK_LISTS);
+      noteRemoteExits(allListsRef.current, liveByList,
+        Object.keys(allListsRef.current || {}).filter(k => !shared.has(k)));
       setAllLists(prev => {
         const next = { ...prev };
         Object.keys(next).forEach(k => { if (!shared.has(k)) next[k] = liveByList[k] || []; });
@@ -10989,6 +11103,7 @@ function LittleFiresApp() {
       const archived = inOrder.filter(r => r.archived);
       const liveByList = unflattenByList(live, sharedKeysRef.current);
       const archByList = unflattenByList(archived.map(({ archived: _a, ...rest }) => rest), sharedKeysRef.current);
+      noteRemoteExits(allListsRef.current, liveByList, sharedKeysRef.current);
       setAllLists(prev => {
         const next = { ...prev };
         sharedKeysRef.current.forEach(k => { next[k] = liveByList[k] || []; });
@@ -11408,7 +11523,7 @@ function LittleFiresApp() {
       const masterTasks = [];
       visibleTaskLists.forEach(listName => {
         if (allLists[listName]) {
-          allLists[listName].forEach((task, index) => {
+          withRemoteExits(allLists[listName], listName, remoteExits).forEach((task, index) => {
             masterTasks.push({
               ...task,
               sourceList: listName,
@@ -11441,13 +11556,13 @@ function LittleFiresApp() {
     // archived row is present and can be expanded).
     if (searchQuery && archivedTasks[currentList]) {
       return [
-        ...(allLists[currentList] || []),
+        ...withRemoteExits(allLists[currentList], currentList, remoteExits),
         ...archivedTasks[currentList].map((task, index) => ({
           ...task, sourceList: currentList, sourceIndex: index, isArchived: true
         }))
       ];
     }
-    return allLists[currentList] || [];
+    return withRemoteExits(allLists[currentList], currentList, remoteExits);
   };
 
   const applyFilters = (tasks) => {
@@ -15015,13 +15130,14 @@ function LittleFiresApp() {
     toggleTask,
     updateTaskDetails,
     updateTaskDueDate,
-    updateTaskPriority
+    updateTaskPriority,
+    clearRemoteExit
   }), [
     allLists, editingTaskName, expandedTaskId, settings, partnerDisplayName,
     archiveTask, unarchiveTask, deleteArchivedTask, assignTaskToProject, canReorderTogether, cycleAssignment,
     deleteTask, findTask, getAllProjects, isFeatureOn, isSharedList,
     moveTaskToSection, parseLocalDateTime, renameTask, reorderTask,
-    toggleTask, updateTaskDetails, updateTaskDueDate, updateTaskPriority
+    toggleTask, updateTaskDetails, updateTaskDueDate, updateTaskPriority, clearRemoteExit
   ]);
 
   return (

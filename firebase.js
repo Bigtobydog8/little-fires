@@ -147,9 +147,41 @@ export {
 // while the app carried on as if it were syncing. Each call now starts from
 // a chain that has had its failure absorbed, and returns its OWN promise, so
 // the caller still sees its own error and keeps the stamps un-advanced.
+// 18 Dec 2026: circuit breaker. A sync bug that writes in a loop costs the
+// whole free daily quota in hours and leaves every device unable to sync
+// until the next day. Normal use is a few writes per edit; even a full
+// first sync is a few thousand documents once. Past WRITE_LIMIT documents
+// in WRITE_WINDOW_MS, this page stops sending and says so, and stays
+// stopped until it is reloaded - a loop that pauses and resumes would still
+// drain the quota, just more slowly.
+const WRITE_LIMIT = 3000;
+const WRITE_WINDOW_MS = 10 * 60 * 1000;
+let writeLog = [];        // [timestamp, count]
+let writesTripped = false;
+function writeBudgetAllows(n) {
+  if (writesTripped) return false;
+  const now = Date.now();
+  writeLog = writeLog.filter(([t]) => now - t < WRITE_WINDOW_MS);
+  const used = writeLog.reduce((sum, [, c]) => sum + c, 0);
+  if (used + n > WRITE_LIMIT) {
+    writesTripped = true;
+    console.error('pushDocs: write limit tripped (' + (used + n) + ' docs in 10 min); sending stopped until reload');
+    return false;
+  }
+  writeLog.push([now, n]);
+  return true;
+}
+
 let pushChain = Promise.resolve();
-export function pushDocs(ops) {
+export function pushDocs(ops, options) {
   if (!ops || !ops.length) return pushChain.catch(() => {});
+  // `deliberate` is for the one bulk upload a person asks for by pressing a
+  // button; everything automatic goes through the budget.
+  if (!(options && options.deliberate) && !writeBudgetAllows(ops.length)) {
+    const err = new Error('write limit reached');
+    err.code = 'lf/write-limit';
+    return Promise.reject(err);
+  }
   const run = pushChain.catch(() => {}).then(async () => {
     for (let i = 0; i < ops.length; i += 450) {
       const slice = ops.slice(i, i + 450);
